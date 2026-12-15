@@ -5,10 +5,8 @@ on:
     branches:
       - '**'
   push:
-    branches-ignore:
-      - 'dependabot/**'
-    tags-ignore:
-      - '**'
+    branches:
+      - main
 
 permissions:
   contents: read
@@ -19,7 +17,7 @@ jobs:
     runs-on: ubuntu-latest
     strategy:
       matrix:
-        go-version: [ '1.24.x' ]
+        go-version: [ '1.27.x' ]
 
     steps:
       - uses: actions/checkout@v7

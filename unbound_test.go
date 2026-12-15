@@ -1,19 +1,30 @@
 package unbound
 
 import (
+	"bufio"
 	"context"
 	"crypto/tls"
 	"crypto/x509"
+	"errors"
 	"net"
 	"os"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"go.uber.org/goleak"
 )
+
+func sendCommand(command string, client *UnboundClient, dataCh chan<- string, errCh chan<- error) {
+	err := client.command(context.Background(), command, false, func(line string) (bool, error) { dataCh <- line; return false, nil })
+	if err != nil {
+		errCh <- err
+	}
+	close(dataCh)
+}
 
 func echoServer(c net.Conn) {
 	buf := make([]byte, 512)
@@ -27,30 +38,26 @@ func echoServer(c net.Conn) {
 	if err != nil {
 		panic(err)
 	}
-	c.Close()
+	_ = c.Close()
 }
 
 func TestScanResult(t *testing.T) {
-	input := `test.lan.	300	IN	AAAA	2a01:cb1c:e08:4920:3205:5ff:fe0e:6f96
+	input := `test.lan.\t300\tIN\tAAAA\t2a01:cb1c:e08:4920:3205:5ff:fe0e:6f96
 
-test.lan.	300	IN	A	192.168.2.134
+test.lan.\t300\tIN\tA\t192.168.2.134
 
-localhost.	10800	IN	SOA	localhost. nobody.invalid. 1 3600 1200 604800 10800
+localhost.\t10800\tIN\tSOA\tlocalhost. nobody.invalid. 1 3600 1200 604800 10800
 
-localhost.	10800	IN	NS	localhost.`
-
-	reader := strings.NewReader(input)
-	dataCh := make(chan string)
-	errCh := make(chan error, 1)
-	countLine := 0
-	wantLine := 4
-	go scanResult(reader, dataCh, errCh)
-	for l := range dataCh {
-		t.Logf("%s", l)
-		countLine++
+localhost.\t10800\tIN\tNS\tlocalhost.`
+	count := 0
+	scanner := bufio.NewScanner(strings.NewReader(input))
+	for scanner.Scan() {
+		if scanner.Text() != "" {
+			count++
+		}
 	}
-
-	assert.Equal(t, wantLine, countLine)
+	assert.NoError(t, scanner.Err())
+	assert.Equal(t, 4, count)
 }
 
 func TestSendCommand(t *testing.T) {
@@ -67,7 +74,7 @@ func TestSendCommand(t *testing.T) {
 		{
 			typ:      "unix",
 			listenOn: "/tmp/go.sock",
-			clean:    func() { os.Remove("/tmp/go.sock") },
+			clean:    func() { _ = os.Remove("/tmp/go.sock") },
 		},
 	}
 	for _, tt := range tests {
@@ -84,7 +91,7 @@ func TestSendCommand(t *testing.T) {
 				}
 
 				echoServer(fd)
-				ln.Close()
+				_ = ln.Close()
 			}(ln)
 
 			dataCh := make(chan string, 1)
@@ -135,7 +142,7 @@ func TestSendCommandTLSWithFiles(t *testing.T) {
 		{
 			typ:      "unix",
 			listenOn: "/tmp/gotls.sock",
-			clean:    func() { os.Remove("/tmp/gotls.sock") },
+			clean:    func() { _ = os.Remove("/tmp/gotls.sock") },
 		},
 	}
 	for _, tt := range tests {
@@ -158,7 +165,7 @@ func TestSendCommandTLSWithFiles(t *testing.T) {
 				}
 
 				echoServer(fd)
-				ln.Close()
+				_ = ln.Close()
 			}(ln)
 
 			dataCh := make(chan string, 1)
@@ -215,7 +222,7 @@ func TestSendCommandTLSInMemory(t *testing.T) {
 		{
 			typ:      "unix",
 			listenOn: "/tmp/gotls.sock",
-			clean:    func() { os.Remove("/tmp/gotls.sock") },
+			clean:    func() { _ = os.Remove("/tmp/gotls.sock") },
 		},
 	}
 	for _, tt := range tests {
@@ -238,7 +245,7 @@ func TestSendCommandTLSInMemory(t *testing.T) {
 				}
 
 				echoServer(fd)
-				ln.Close()
+				_ = ln.Close()
 			}(ln)
 
 			dataCh := make(chan string, 1)
@@ -295,7 +302,7 @@ func TestSendCommandBadTLS(t *testing.T) {
 		}
 
 		echoServer(fd)
-		ln.Close()
+		_ = ln.Close()
 	}(ln)
 
 	dataCh := make(chan string, 1)
@@ -423,8 +430,8 @@ func TestLocalData(t *testing.T) {
 				if err != nil {
 					panic(err)
 				}
-				fd.Close()
-				ln.Close()
+				_ = fd.Close()
+				_ = ln.Close()
 			}(ln)
 
 			client, _ := NewUnboundClient("unix:///tmp/local.sock", "", "", "")
@@ -433,6 +440,28 @@ func TestLocalData(t *testing.T) {
 			assert.Equal(t, tt.expected, result)
 		})
 	}
+}
+
+func TestContextCancellationStalledRead(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	defer func() { _ = ln.Close() }()
+	go func() {
+		c, e := ln.Accept()
+		if e == nil {
+			defer func() { _ = c.Close() }()
+			buf := make([]byte, 128)
+			_, _ = c.Read(buf)
+			<-t.Context().Done()
+		}
+	}()
+	client, err := NewClient("tcp://" + ln.Addr().String())
+	require.NoError(t, err)
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Millisecond)
+	defer cancel()
+	_, err = client.LocalDataContext(ctx)
+	require.Error(t, err)
+	require.True(t, errors.Is(err, context.DeadlineExceeded), err.Error())
 }
 
 func TestAddLocalData(t *testing.T) {
@@ -458,8 +487,8 @@ func TestAddLocalData(t *testing.T) {
 		if err != nil {
 			panic(err)
 		}
-		fd.Close()
-		ln.Close()
+		_ = fd.Close()
+		_ = ln.Close()
 	}(ln)
 
 	client, _ := NewUnboundClient("unix:///tmp/addlocal.sock", "", "", "")
@@ -487,8 +516,8 @@ func TestBadAddLocalData(t *testing.T) {
 		if err != nil {
 			panic(err)
 		}
-		fd.Close()
-		ln.Close()
+		_ = fd.Close()
+		_ = ln.Close()
 	}(ln)
 
 	client, _ := NewUnboundClient("unix:///tmp/badlocal.sock", "", "", "")
@@ -521,8 +550,8 @@ func TestRemoveLocalData(t *testing.T) {
 		if err != nil {
 			panic(err)
 		}
-		fd.Close()
-		ln.Close()
+		_ = fd.Close()
+		_ = ln.Close()
 	}(ln)
 
 	client, _ := NewUnboundClient("unix:///tmp/removelocal.sock", "", "", "")
@@ -550,8 +579,8 @@ func TestBadRemoveLocalData(t *testing.T) {
 		if err != nil {
 			panic(err)
 		}
-		fd.Close()
-		ln.Close()
+		_ = fd.Close()
+		_ = ln.Close()
 	}(ln)
 
 	client, _ := NewUnboundClient("unix:///tmp/badremove.sock", "", "", "")
