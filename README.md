@@ -1,7 +1,7 @@
 Go Unbound
 -----------
 
-Use unbound-control from a Go Library.
+Use unbound-control from a Go Library. Import `context` and `time` for the context-aware example below.
 
 ## Quick start
 
@@ -19,6 +19,22 @@ client, err := NewClient("unix:///run/unbound.sock",
 ```
 
 If you are using TCP the address must be prefixed by `tcp://`.
+
+Context-aware operations can bound requests and interrupt blocked network I/O:
+
+```go
+ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+defer cancel()
+records, err := client.LocalDataContext(ctx)
+if err != nil {
+    // records may contain results received before the error.
+}
+err = client.AddLocalDataContext(ctx, rr)
+err = client.RemoveLocalDataContext(ctx, rr)
+```
+
+`LocalData()` retains its best-effort behavior and returns partial records without
+an error value; use `LocalDataContext` when you need to observe retrieval errors.
 
 ## Documentation
 

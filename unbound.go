@@ -3,6 +3,7 @@ package unbound
 
 import (
 	"bufio"
+	"context"
 	"crypto/tls"
 	"crypto/x509"
 	"fmt"
@@ -16,7 +17,8 @@ import (
 
 // Unbound client interface
 type Client interface {
-	// Retrieve local data from Unbound
+	// Retrieve local data from Unbound. On transport errors, returns any records
+	// received before the error.
 	LocalData() []RR
 	// Add a record to unbound
 	AddLocalData(rr RR) error
@@ -35,9 +37,8 @@ type RR struct {
 // Unbound client configuration
 type UnboundClient struct {
 	Client
-	scheme string
-	host   string
-
+	scheme    string
+	host      string
 	tlsConfig *tls.Config
 }
 
@@ -50,185 +51,172 @@ func NewClient(host string, opts ...OptionFn) (*UnboundClient, error) {
 			return nil, err
 		}
 	}
-
 	parsedURL, err := url.Parse(host)
 	if err != nil {
 		return nil, err
 	}
-
 	clientHost := parsedURL.Host
 	if parsedURL.Scheme == "unix" {
 		clientHost = parsedURL.Path
 	}
-
-	return &UnboundClient{
-		scheme:    parsedURL.Scheme,
-		host:      clientHost,
-		tlsConfig: (*UnboundClient)(nil).buildTLSConfig(options),
-	}, nil
+	return &UnboundClient{scheme: parsedURL.Scheme, host: clientHost, tlsConfig: (*UnboundClient)(nil).buildTLSConfig(options)}, nil
 }
 
 // Deprecated: Use NewClient instead.
 func NewUnboundClient(host string, serverCertFile, controlPrivateKeyFile, controlCertFile string) (*UnboundClient, error) {
-	return NewClient(host,
-		WithServerCertificatesFile(serverCertFile),
-		WithControlCertificatesFile(controlCertFile),
-		WithControlPrivateKeyFile(controlPrivateKeyFile),
-	)
+	return NewClient(host, WithServerCertificatesFile(serverCertFile), WithControlCertificatesFile(controlCertFile), WithControlPrivateKeyFile(controlPrivateKeyFile))
 }
 
 func (_ *UnboundClient) buildTLSConfig(opts Options) *tls.Config {
 	if len(opts.ServerCertificates) == 0 && len(opts.ControlCertificates) == 0 {
 		return nil
 	}
-
 	roots := x509.NewCertPool()
 	for _, cert := range opts.ServerCertificates {
 		roots.AddCert(cert)
 	}
-
-	controlCertificate := tls.Certificate{
-		Certificate: func() (certs [][]byte) {
-			for _, cert := range opts.ControlCertificates {
-				certs = append(certs, cert.Raw)
-			}
-			return certs
-		}(),
-		PrivateKey: opts.ControlPrivateKey,
-	}
-
-	return &tls.Config{
-		Certificates: []tls.Certificate{controlCertificate},
-		RootCAs:      roots,
-		ServerName:   "unbound",
-	}
+	controlCertificate := tls.Certificate{Certificate: func() (certs [][]byte) {
+		for _, cert := range opts.ControlCertificates {
+			certs = append(certs, cert.Raw)
+		}
+		return certs
+	}(), PrivateKey: opts.ControlPrivateKey}
+	return &tls.Config{Certificates: []tls.Certificate{controlCertificate}, RootCAs: roots, ServerName: "unbound"}
 }
 
-// Return all local records of an unbound server
+// LocalData returns all local records. If retrieval fails, it returns records
+// received so far (best effort); use LocalDataContext to inspect errors.
 func (u *UnboundClient) LocalData() []RR {
-	dataCh := make(chan string)
-	errCh := make(chan error, 1)
-
 	var rrs []RR
-	go sendCommand("list_local_data", u, dataCh, errCh)
-	select {
-	case line := <-dataCh:
+	_ = u.command(context.Background(), "list_local_data", false, func(line string) (bool, error) {
 		if rr, err := parseLocalData(line); err == nil {
 			rrs = append(rrs, rr)
 		}
-		for line = range dataCh {
-			if rr, err := parseLocalData(line); err == nil {
-				rrs = append(rrs, rr)
-			}
-		}
-		break
-	case <-errCh:
-		return nil
-	}
-
+		return false, nil
+	})
 	return rrs
 }
 
-// Add a record to the unbound server
-func (u *UnboundClient) AddLocalData(rr RR) error {
-	dataCh := make(chan string)
-	errCh := make(chan error, 1)
-
-	var sb strings.Builder
-
-	sb.WriteString("local_data ")
-	sb.WriteString(fmt.Sprintf("%s\t%d\tIN\t%s\t%s", rr.Name, rr.TTL, rr.Type, rr.Value))
-
-	go sendCommand(sb.String(), u, dataCh, errCh)
-
-	select {
-	case line := <-dataCh:
-		if strings.ToLower(line) != "ok" {
-			return fmt.Errorf("Failed to add local data: %s", line)
+// LocalDataContext retrieves records through EOF and returns partial records with
+// any read or parsing error.
+func (u *UnboundClient) LocalDataContext(ctx context.Context) ([]RR, error) {
+	var rrs []RR
+	err := u.command(ctx, "list_local_data", false, func(line string) (bool, error) {
+		rr, err := parseLocalData(line)
+		if err != nil {
+			return false, err
 		}
-		break
-	case err := <-errCh:
-		return fmt.Errorf("Failed to add local data: %v", err)
-	}
+		rrs = append(rrs, rr)
+		return false, nil
+	})
+	return rrs, err
+}
 
+// AddLocalData adds a record to the unbound server.
+func (u *UnboundClient) AddLocalData(rr RR) error {
+	return u.AddLocalDataContext(context.Background(), rr)
+}
+
+// AddLocalDataContext adds a record, returning after the first nonempty acknowledgement.
+func (u *UnboundClient) AddLocalDataContext(ctx context.Context, rr RR) error {
+	command := fmt.Sprintf("local_data %s\t%d\tIN\t%s\t%s", rr.Name, rr.TTL, rr.Type, rr.Value)
+	if err := u.command(ctx, command, true, func(line string) (bool, error) {
+		if strings.EqualFold(line, "ok") {
+			return true, nil
+		}
+		return true, fmt.Errorf("unexpected response: %s", line)
+	}); err != nil {
+		return fmt.Errorf("Failed to add local data: %w", err)
+	}
 	return nil
 }
 
-// Remove a record from the unbound server
+// RemoveLocalData removes a record from the unbound server.
 func (u *UnboundClient) RemoveLocalData(rr RR) error {
-	dataCh := make(chan string)
-	errCh := make(chan error, 1)
+	return u.RemoveLocalDataContext(context.Background(), rr)
+}
 
-	var sb strings.Builder
-
-	sb.WriteString("local_data_remove ")
-	sb.WriteString(rr.Name)
-
-	go sendCommand(sb.String(), u, dataCh, errCh)
-
-	select {
-	case line := <-dataCh:
-		if strings.ToLower(line) != "ok" {
-			return fmt.Errorf("Failed to delete local data: %s", line)
+// RemoveLocalDataContext removes a record, returning after the first nonempty acknowledgement.
+func (u *UnboundClient) RemoveLocalDataContext(ctx context.Context, rr RR) error {
+	if err := u.command(ctx, "local_data_remove "+rr.Name, true, func(line string) (bool, error) {
+		if strings.EqualFold(line, "ok") {
+			return true, nil
 		}
-		break
-	case err := <-errCh:
-		return fmt.Errorf("Failed to delete local data: %v", err)
+		return true, fmt.Errorf("unexpected response: %s", line)
+	}); err != nil {
+		return fmt.Errorf("Failed to delete local data: %w", err)
 	}
-
 	return nil
 }
 
 func parseLocalData(data string) (RR, error) {
 	if matches := rrPattern.FindStringSubmatch(data); matches != nil {
-		// Don't care about error since with the regex it is a number
 		ttl, _ := strconv.Atoi(matches[2])
-		return RR{
-			Name:  matches[1],
-			TTL:   ttl,
-			Type:  matches[3],
-			Value: matches[4],
-		}, nil
+		return RR{Name: matches[1], TTL: ttl, Type: matches[3], Value: matches[4]}, nil
 	}
 	return RR{}, fmt.Errorf("No match found in data")
 }
 
-func scanResult(input io.Reader, dataCh chan<- string, errCh chan<- error) {
-	scanner := bufio.NewScanner(input)
-	scanner.Split(bufio.ScanLines)
-
-	for scanner.Scan() {
-		if scanner.Text() == "" {
-			continue
-		}
-
-		dataCh <- scanner.Text()
+// command owns its socket synchronously. A cancellation watcher closes it so
+// cancellation interrupts dialing, TLS negotiation, writes, and blocked reads.
+func (u *UnboundClient) command(ctx context.Context, command string, requireAck bool, handle func(string) (bool, error)) error {
+	if err := ctx.Err(); err != nil {
+		return err
 	}
-	close(dataCh)
-
-	errCh <- scanner.Err()
-}
-
-func sendCommand(command string, client *UnboundClient, dataCh chan<- string, errCh chan<- error) {
-	var (
-		conn net.Conn
-		err  error
-	)
-
-	if client.tlsConfig == nil {
-		conn, err = net.Dial(client.scheme, client.host)
+	dialer := net.Dialer{}
+	var conn net.Conn
+	var err error
+	if u.tlsConfig == nil {
+		conn, err = dialer.DialContext(ctx, u.scheme, u.host)
 	} else {
-		conn, err = tls.Dial(client.scheme, client.host, client.tlsConfig)
+		conn, err = (&tls.Dialer{NetDialer: &dialer, Config: u.tlsConfig}).DialContext(ctx, u.scheme, u.host)
 	}
 	if err != nil {
-		errCh <- err
-		return
+		return err
 	}
 	defer conn.Close()
-	_, err = conn.Write([]byte("UBCT1 " + command + "\n"))
-	if err != nil {
-		errCh <- err
-		return
+	stop := make(chan struct{})
+	watchDone := make(chan struct{})
+	go func() {
+		defer close(watchDone)
+		select {
+		case <-ctx.Done():
+			conn.Close()
+		case <-stop:
+		}
+	}()
+	defer func() { close(stop); <-watchDone }()
+	if _, err = io.WriteString(conn, "UBCT1 "+command+"\n"); err != nil {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		return err
 	}
-	scanResult(conn, dataCh, errCh)
+	scanner := bufio.NewScanner(conn)
+	for scanner.Scan() {
+		line := scanner.Text()
+		if line == "" {
+			continue
+		}
+		done, err := handle(line)
+		if err != nil {
+			return err
+		}
+		if done {
+			return nil
+		}
+	}
+	if err := scanner.Err(); err != nil {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		return err
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if requireAck {
+		return io.EOF
+	}
+	return nil
 }
