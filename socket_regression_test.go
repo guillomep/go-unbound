@@ -16,13 +16,13 @@ func responseClient(t *testing.T, response string, keepOpen bool) *UnboundClient
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { ln.Close() })
+	t.Cleanup(func() { _ = ln.Close() })
 	go func() {
 		conn, err := ln.Accept()
 		if err != nil {
 			return
 		}
-		defer conn.Close()
+		defer func() { _ = conn.Close() }()
 		buf := make([]byte, 4096)
 		if _, err := conn.Read(buf); err != nil {
 			return

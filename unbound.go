@@ -67,7 +67,7 @@ func NewUnboundClient(host string, serverCertFile, controlPrivateKeyFile, contro
 	return NewClient(host, WithServerCertificatesFile(serverCertFile), WithControlCertificatesFile(controlCertFile), WithControlPrivateKeyFile(controlPrivateKeyFile))
 }
 
-func (_ *UnboundClient) buildTLSConfig(opts Options) *tls.Config {
+func (*UnboundClient) buildTLSConfig(opts Options) *tls.Config {
 	if len(opts.ServerCertificates) == 0 && len(opts.ControlCertificates) == 0 {
 		return nil
 	}
@@ -126,7 +126,7 @@ func (u *UnboundClient) AddLocalDataContext(ctx context.Context, rr RR) error {
 		}
 		return true, fmt.Errorf("unexpected response: %s", line)
 	}); err != nil {
-		return fmt.Errorf("Failed to add local data: %w", err)
+		return fmt.Errorf("failed to add local data: %w", err)
 	}
 	return nil
 }
@@ -144,7 +144,7 @@ func (u *UnboundClient) RemoveLocalDataContext(ctx context.Context, rr RR) error
 		}
 		return true, fmt.Errorf("unexpected response: %s", line)
 	}); err != nil {
-		return fmt.Errorf("Failed to delete local data: %w", err)
+		return fmt.Errorf("failed to delete local data: %w", err)
 	}
 	return nil
 }
@@ -154,7 +154,7 @@ func parseLocalData(data string) (RR, error) {
 		ttl, _ := strconv.Atoi(matches[2])
 		return RR{Name: matches[1], TTL: ttl, Type: matches[3], Value: matches[4]}, nil
 	}
-	return RR{}, fmt.Errorf("No match found in data")
+	return RR{}, fmt.Errorf("no match found in data")
 }
 
 // command owns its socket synchronously. A cancellation watcher closes it so
@@ -174,14 +174,14 @@ func (u *UnboundClient) command(ctx context.Context, command string, requireAck 
 	if err != nil {
 		return err
 	}
-	defer conn.Close()
+	defer func() { _ = conn.Close() }()
 	stop := make(chan struct{})
 	watchDone := make(chan struct{})
 	go func() {
 		defer close(watchDone)
 		select {
 		case <-ctx.Done():
-			conn.Close()
+			_ = conn.Close()
 		case <-stop:
 		}
 	}()

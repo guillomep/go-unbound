@@ -38,7 +38,7 @@ func echoServer(c net.Conn) {
 	if err != nil {
 		panic(err)
 	}
-	c.Close()
+	_ = c.Close()
 }
 
 func TestScanResult(t *testing.T) {
@@ -74,7 +74,7 @@ func TestSendCommand(t *testing.T) {
 		{
 			typ:      "unix",
 			listenOn: "/tmp/go.sock",
-			clean:    func() { os.Remove("/tmp/go.sock") },
+			clean:    func() { _ = os.Remove("/tmp/go.sock") },
 		},
 	}
 	for _, tt := range tests {
@@ -91,7 +91,7 @@ func TestSendCommand(t *testing.T) {
 				}
 
 				echoServer(fd)
-				ln.Close()
+				_ = ln.Close()
 			}(ln)
 
 			dataCh := make(chan string, 1)
@@ -142,7 +142,7 @@ func TestSendCommandTLSWithFiles(t *testing.T) {
 		{
 			typ:      "unix",
 			listenOn: "/tmp/gotls.sock",
-			clean:    func() { os.Remove("/tmp/gotls.sock") },
+			clean:    func() { _ = os.Remove("/tmp/gotls.sock") },
 		},
 	}
 	for _, tt := range tests {
@@ -165,7 +165,7 @@ func TestSendCommandTLSWithFiles(t *testing.T) {
 				}
 
 				echoServer(fd)
-				ln.Close()
+				_ = ln.Close()
 			}(ln)
 
 			dataCh := make(chan string, 1)
@@ -222,7 +222,7 @@ func TestSendCommandTLSInMemory(t *testing.T) {
 		{
 			typ:      "unix",
 			listenOn: "/tmp/gotls.sock",
-			clean:    func() { os.Remove("/tmp/gotls.sock") },
+			clean:    func() { _ = os.Remove("/tmp/gotls.sock") },
 		},
 	}
 	for _, tt := range tests {
@@ -245,7 +245,7 @@ func TestSendCommandTLSInMemory(t *testing.T) {
 				}
 
 				echoServer(fd)
-				ln.Close()
+				_ = ln.Close()
 			}(ln)
 
 			dataCh := make(chan string, 1)
@@ -302,7 +302,7 @@ func TestSendCommandBadTLS(t *testing.T) {
 		}
 
 		echoServer(fd)
-		ln.Close()
+		_ = ln.Close()
 	}(ln)
 
 	dataCh := make(chan string, 1)
@@ -430,8 +430,8 @@ func TestLocalData(t *testing.T) {
 				if err != nil {
 					panic(err)
 				}
-				fd.Close()
-				ln.Close()
+				_ = fd.Close()
+				_ = ln.Close()
 			}(ln)
 
 			client, _ := NewUnboundClient("unix:///tmp/local.sock", "", "", "")
@@ -445,11 +445,11 @@ func TestLocalData(t *testing.T) {
 func TestContextCancellationStalledRead(t *testing.T) {
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	require.NoError(t, err)
-	defer ln.Close()
+	defer func() { _ = ln.Close() }()
 	go func() {
 		c, e := ln.Accept()
 		if e == nil {
-			defer c.Close()
+			defer func() { _ = c.Close() }()
 			buf := make([]byte, 128)
 			_, _ = c.Read(buf)
 			<-t.Context().Done()
@@ -487,8 +487,8 @@ func TestAddLocalData(t *testing.T) {
 		if err != nil {
 			panic(err)
 		}
-		fd.Close()
-		ln.Close()
+		_ = fd.Close()
+		_ = ln.Close()
 	}(ln)
 
 	client, _ := NewUnboundClient("unix:///tmp/addlocal.sock", "", "", "")
@@ -516,8 +516,8 @@ func TestBadAddLocalData(t *testing.T) {
 		if err != nil {
 			panic(err)
 		}
-		fd.Close()
-		ln.Close()
+		_ = fd.Close()
+		_ = ln.Close()
 	}(ln)
 
 	client, _ := NewUnboundClient("unix:///tmp/badlocal.sock", "", "", "")
@@ -550,8 +550,8 @@ func TestRemoveLocalData(t *testing.T) {
 		if err != nil {
 			panic(err)
 		}
-		fd.Close()
-		ln.Close()
+		_ = fd.Close()
+		_ = ln.Close()
 	}(ln)
 
 	client, _ := NewUnboundClient("unix:///tmp/removelocal.sock", "", "", "")
@@ -579,8 +579,8 @@ func TestBadRemoveLocalData(t *testing.T) {
 		if err != nil {
 			panic(err)
 		}
-		fd.Close()
-		ln.Close()
+		_ = fd.Close()
+		_ = ln.Close()
 	}(ln)
 
 	client, _ := NewUnboundClient("unix:///tmp/badremove.sock", "", "", "")
